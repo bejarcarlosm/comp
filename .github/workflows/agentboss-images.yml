@@ -1,0 +1,53 @@
+# Construye las 4 imagenes de Comp AI en un runner de GitHub (no en servidores propios).
+# Va en el fork (AGPL-3.0: los cambios viven ahi). La IP privada se pasa como input al lanzarlo.
+name: agentboss-images
+on:
+  push:
+    branches: [agentboss/selfhost-vps8]
+  workflow_dispatch:
+    inputs:
+      tailnet_ip:
+        description: 'IP privada del host (se hornea en NEXT_PUBLIC_*); por defecto la variable TAILNET_IP del repo'
+        required: false
+permissions:
+  contents: read
+  packages: write
+env:
+  PREFIX: ghcr.io/${{ github.repository_owner }}/comp-ai
+jobs:
+  build:
+    runs-on: ubuntu-latest   # repo público: 4 vCPU / 16 GB, alcanza para --max_old_space_size=6144
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: migrator, file: Dockerfile, target: migrator }
+          - { name: app,      file: Dockerfile, target: app }
+          - { name: portal,   file: Dockerfile, target: portal }
+          - { name: api,      file: apps/api/Dockerfile.multistage, target: production }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
+      - id: tag
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=AGPL-3.0
+          tags: |
+            ${{ env.PREFIX }}-${{ matrix.name }}:${{ steps.tag.outputs.sha }}
+            ${{ env.PREFIX }}-${{ matrix.name }}:latest
+          build-args: |
+            NEXT_PUBLIC_SELF_HOSTED=true
+            NEXT_PUBLIC_BETTER_AUTH_URL=http://${{ inputs.tailnet_ip || vars.TAILNET_IP }}:${{ matrix.name == 'portal' && '3002' || '3000' }}
+            NEXT_PUBLIC_PORTAL_URL=http://${{ inputs.tailnet_ip || vars.TAILNET_IP }}:3002
+            NEXT_PUBLIC_API_URL=http://${{ inputs.tailnet_ip || vars.TAILNET_IP }}:3333
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
