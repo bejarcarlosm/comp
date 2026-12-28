@@ -97,6 +97,7 @@ services:
       NODE_ENV: production
       PORT: '3333'
       SELF_HOSTED: 'true'
+      EMAIL_DIRECT_SEND: 'true' # sin Trigger.dev: correos de login directo por Resend
       NEXT_PUBLIC_SELF_HOSTED: 'true'
       BASE_URL: http://${TAILNET_IP}:3333
       BETTER_AUTH_URL: http://${TAILNET_IP}:3333
