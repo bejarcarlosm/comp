@@ -60,7 +60,9 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     ports: ['${TAILNET_IP}:9000:9000']
     volumes: [comp_minio:/data]
-    networks: [edge]
+    # Red propia: si MinIO compartiera puente con el api, Docker no aplica el DNAT del
+    # puerto publicado y el api no alcanzaria http://${TAILNET_IP}:9000 (hairpin).
+    networks: [s3]
     deploy: { resources: { limits: { memory: 512M } } }
     logging: *logging
 
@@ -193,6 +195,7 @@ networks:
   db:
     internal: true # postgres sin salida a internet ni puertos publicados
   edge: {}
+  s3: {}
 
 volumes:
   comp_pgdata:
