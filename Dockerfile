@@ -44,6 +44,7 @@ FROM deps AS workspace
 
 WORKDIR /app
 
+COPY turbo.json ./
 COPY packages ./packages
 COPY apps/app ./apps/app
 COPY apps/portal ./apps/portal
