@@ -36,12 +36,8 @@ services:
       POSTGRES_USER: comp
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     # La llave debe ser 0600 y del usuario postgres: se copia dentro del contenedor.
-    command: >
-      sh -c "cp /certs/server.crt /certs/server.key /tmp/ &&
-             chown postgres:postgres /tmp/server.key && chmod 600 /tmp/server.key &&
-             exec docker-entrypoint.sh postgres -c ssl=on
-               -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
-               -c shared_buffers=256MB -c max_connections=100"
+    # Una sola linea: con un bloque plegado los saltos de linea llegan al shell y cortan el comando.
+    command: ['sh', '-c', 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres:postgres /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c shared_buffers=256MB -c max_connections=100']
     volumes:
       - comp_pgdata:/var/lib/postgresql/data
       - ./certs:/certs:ro
