@@ -27,42 +27,48 @@ COPY apps/portal/package.json ./apps/portal/
 RUN PRISMA_SKIP_POSTINSTALL_GENERATE=true bun install --ignore-scripts
 
 # =============================================================================
-# STAGE 2: Ultra-Minimal Migrator - Only Prisma
+# STAGE 2: Workspace - sources + every workspace package compiled to dist/
+# (AgentBoss patch) Upstream copied the sources and ran `next build` straight
+# away, but @trycompai/auth, billing, company, etc. export from dist/, so the
+# build died with "Module not found: Can't resolve '@trycompai/auth'". Vercel
+# gets this from `turbo build`; the Docker path never did. Here the local
+# packages/db is built too (the published @trycompai/db on npm lags the schema).
 # =============================================================================
-FROM oven/bun:1.4.4 AS migrator
+FROM deps AS workspace
 
 WORKDIR /app
 
-# Copy local Prisma schema and migrations from workspace
-COPY packages/db/prisma ./packages/db/prisma
+COPY packages ./packages
+COPY apps/app ./apps/app
+COPY apps/portal ./apps/portal
 
-# Create minimal package.json for Prisma runtime (also used by seeder)
-RUN echo '{"name":"migrator","type":"module","dependencies":{"prisma":"^6.14.0","@prisma/client":"^6.14.0","@trycompai/db":"^1.3.4","zod":"^3.25.7"}}' > package.json
+# Sources are present now: re-link the workspaces into the hoisted node_modules
+RUN PRISMA_SKIP_POSTINSTALL_GENERATE=true bun install --ignore-scripts
 
-# Install ONLY Prisma dependencies
-RUN bun install
+# Build the dependency closure of app and portal (db, auth, billing, company, ...)
+RUN TURBO_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 SKIP_ENV_VALIDATION=true \
+    bunx turbo run build --ui=stream \
+      --filter='@trycompai/app^...' --filter='@trycompai/portal^...'
 
-# Ensure Prisma can find migrations relative to the published schema path
-# We copy the local migrations into the published package's dist directory
-RUN cp -R packages/db/prisma/migrations node_modules/@trycompai/db/dist/
+# =============================================================================
+# STAGE 2b: Migrator - prisma migrate deploy + seed with the LOCAL packages/db
+# (AgentBoss patch) Upstream installed the published @trycompai/db ^1.3.4 and
+# Prisma 6, which does not match the in-repo schema (Prisma 7, db 2.x).
+# =============================================================================
+FROM workspace AS migrator
 
-# Run migrations against the combined schema published by @trycompai/db
-RUN echo "Running migrations against @trycompai/db combined schema"
-CMD ["bunx", "prisma", "migrate", "deploy", "--schema=node_modules/@trycompai/db/dist/schema.prisma"]
+WORKDIR /app/packages/db
+
+CMD ["bunx", "prisma", "migrate", "deploy"]
 
 # =============================================================================
 # STAGE 3: App Builder
 # =============================================================================
-FROM deps AS app-builder
+FROM workspace AS app-builder
 
 WORKDIR /app
 
-# Copy all source code needed for build
-COPY packages ./packages
-COPY apps/app ./apps/app
-
-# Bring in node_modules for build and prisma prebuild
-COPY --from=deps /app/node_modules ./node_modules
+# Sources and compiled workspace packages come from the workspace stage.
 
 # Pre-combine schemas and generate the Prisma client into
 # node_modules/@prisma/client. The deps stage ran `bun install` with
@@ -72,6 +78,9 @@ COPY --from=deps /app/node_modules ./node_modules
 RUN cd packages/db && node scripts/combine-schemas.js \
                    && node scripts/generate-prisma-client-js.js
 
+# (AgentBoss patch) same as the portal: keep apps/app/prisma/schema in sync with packages/db
+RUN cd apps/app && bun run db:getschema
+
 # Ensure Next build has required public env at build-time
 ARG NEXT_PUBLIC_BETTER_AUTH_URL
 ARG NEXT_PUBLIC_PORTAL_URL
@@ -79,12 +88,14 @@ ARG NEXT_PUBLIC_POSTHOG_KEY
 ARG NEXT_PUBLIC_POSTHOG_HOST
 ARG NEXT_PUBLIC_IS_DUB_ENABLED
 ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_SELF_HOSTED
 ENV NEXT_PUBLIC_BETTER_AUTH_URL=$NEXT_PUBLIC_BETTER_AUTH_URL \
     NEXT_PUBLIC_PORTAL_URL=$NEXT_PUBLIC_PORTAL_URL \
     NEXT_PUBLIC_POSTHOG_KEY=$NEXT_PUBLIC_POSTHOG_KEY \
     NEXT_PUBLIC_POSTHOG_HOST=$NEXT_PUBLIC_POSTHOG_HOST \
     NEXT_PUBLIC_IS_DUB_ENABLED=$NEXT_PUBLIC_IS_DUB_ENABLED \
     NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL \
+    NEXT_PUBLIC_SELF_HOSTED=$NEXT_PUBLIC_SELF_HOSTED \
     NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production \
     NEXT_OUTPUT_STANDALONE=true \
     NODE_OPTIONS=--max_old_space_size=6144
@@ -122,24 +133,24 @@ CMD ["node", "apps/app/server.js"]
 # =============================================================================
 # STAGE 5: Portal Builder
 # =============================================================================
-FROM deps AS portal-builder
+FROM workspace AS portal-builder
 
 WORKDIR /app
 
-# Copy all source code needed for build
-COPY packages ./packages
-COPY apps/portal ./apps/portal
-
-# Bring in node_modules for build and prisma prebuild
-COPY --from=deps /app/node_modules ./node_modules
+# Sources and compiled workspace packages come from the workspace stage.
 
 # Pre-combine schemas for portal build
+# (AgentBoss patch) `build:docker` skips the `prebuild` hook that copies the model
+# files into apps/portal/prisma/schema, so the generated client had no models and
+# `next build` failed type-checking ("no exported member 'Member'"). Copy them here.
 RUN cd packages/db && node scripts/combine-schemas.js
-RUN cp packages/db/dist/schema.prisma apps/portal/prisma/schema.prisma
+RUN cd apps/portal && bun run db:getschema
 
 # Ensure Next build has required public env at build-time
 ARG NEXT_PUBLIC_BETTER_AUTH_URL
+ARG NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_BETTER_AUTH_URL=$NEXT_PUBLIC_BETTER_AUTH_URL \
+    NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL \
     NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production \
     NEXT_OUTPUT_STANDALONE=true \
     NODE_OPTIONS=--max_old_space_size=6144

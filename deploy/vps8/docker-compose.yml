@@ -1,0 +1,203 @@
+# Comp AI (fork AGPL-3.0 de trycompai/comp) — despliegue single-host, SOLO red privada.
+#
+# Acceso: todo se publica en la IP privada del host (TAILNET_IP), nunca en 0.0.0.0.
+# Postgres no publica puertos y vive en una red interna (internal: true).
+# Secretos: un archivo .env (0600, fuera de git) con los nombres de env.example.
+name: comp-ai
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: '10m', max-file: '3', compress: 'true' }
+
+x-db-env: &db-env
+  # Host `postgres` (no localhost) => el código EXIGE TLS verificado (packages/db/src/ssl-config.ts).
+  # Por eso Postgres usa una CA privada (gen-pg-tls.sh) y los servicios confían en ella.
+  DATABASE_URL: postgresql://comp:${POSTGRES_PASSWORD}@postgres:5432/comp
+  NODE_EXTRA_CA_CERTS: /certs/ca.crt
+
+x-s3-env: &s3-env
+  # MinIO propio de este compose (path-style: la API pone forcePathStyle cuando hay endpoint).
+  # El endpoint usa la IP tailnet porque el navegador firma/sube directo contra el.
+  APP_AWS_ENDPOINT: http://${TAILNET_IP}:9000
+  APP_AWS_REGION: us-east-1
+  APP_AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+  APP_AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  APP_AWS_BUCKET_NAME: comp-ai
+  APP_AWS_ORG_ASSETS_BUCKET: comp-ai
+  APP_AWS_QUESTIONNAIRE_UPLOAD_BUCKET: comp-ai
+  APP_AWS_KNOWLEDGE_BASE_BUCKET: comp-ai
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: comp
+      POSTGRES_USER: comp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # La llave debe ser 0600 y del usuario postgres: se copia dentro del contenedor.
+    command: >
+      sh -c "cp /certs/server.crt /certs/server.key /tmp/ &&
+             chown postgres:postgres /tmp/server.key && chmod 600 /tmp/server.key &&
+             exec docker-entrypoint.sh postgres -c ssl=on
+               -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
+               -c shared_buffers=256MB -c max_connections=100"
+    volumes:
+      - comp_pgdata:/var/lib/postgresql/data
+      - ./certs:/certs:ro
+    networks: [db]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U comp -d comp']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy: { resources: { limits: { memory: 768M } } }
+    logging: *logging
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    restart: unless-stopped
+    entrypoint: ['sh', '-c']
+    command: ['mkdir -p /data/comp-ai && exec minio server --address ":9000" --console-address "127.0.0.1:9001" /data']
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports: ['${TAILNET_IP}:9000:9000']
+    volumes: [comp_minio:/data]
+    networks: [edge]
+    deploy: { resources: { limits: { memory: 512M } } }
+    logging: *logging
+
+  # Jobs de una sola vez: comparten la red de postgres => `localhost` => sin TLS (ver ssl-config.ts).
+  migrator:
+    image: ${COMP_IMAGE_PREFIX}-migrator:${COMP_TAG}
+    profiles: [tools]
+    network_mode: 'service:postgres'
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgresql://comp:${POSTGRES_PASSWORD}@localhost:5432/comp
+    command: ['bunx', 'prisma', 'migrate', 'deploy']
+    logging: *logging
+
+  seeder:
+    image: ${COMP_IMAGE_PREFIX}-migrator:${COMP_TAG}
+    profiles: [tools]
+    network_mode: 'service:postgres'
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgresql://comp:${POSTGRES_PASSWORD}@localhost:5432/comp
+    command: ['bun', 'prisma/seed/seed.ts']
+    logging: *logging
+
+  api:
+    image: ${COMP_IMAGE_PREFIX}-api:${COMP_TAG}
+    restart: unless-stopped
+    depends_on: { postgres: { condition: service_healthy }, minio: { condition: service_started } }
+    ports: ['${TAILNET_IP}:3333:3333']
+    environment:
+      <<: [*db-env, *s3-env]
+      NODE_ENV: production
+      PORT: '3333'
+      SELF_HOSTED: 'true'
+      NEXT_PUBLIC_SELF_HOSTED: 'true'
+      BASE_URL: http://${TAILNET_IP}:3333
+      BETTER_AUTH_URL: http://${TAILNET_IP}:3333
+      NEXT_PUBLIC_APP_URL: http://${TAILNET_IP}:3000
+      APP_URL: http://${TAILNET_IP}:3000
+      PORTAL_URL: http://${TAILNET_IP}:3002
+      TRUST_APP_URL: http://${TAILNET_IP}:3002
+      AUTH_TRUSTED_ORIGINS: http://${TAILNET_IP}:3000,http://${TAILNET_IP}:3002
+      # Secretos propios
+      SECRET_KEY: ${SECRET_KEY}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      SERVICE_TOKEN_TRIGGER: ${SERVICE_TOKEN_TRIGGER}
+      SERVICE_TOKEN_PORTAL: ${SERVICE_TOKEN_PORTAL}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      # PENDIENTES (Carlos crea las cuentas; vacío = la función falla en voz alta, no en silencio)
+      RESEND_API_KEY: ${RESEND_API_KEY}
+      RESEND_FROM_DEFAULT: ${RESEND_FROM_DEFAULT}
+      RESEND_FROM_SYSTEM: ${RESEND_FROM_SYSTEM}
+      RESEND_FROM_MARKETING: ${RESEND_FROM_DEFAULT}
+      # El módulo de pentest exige una llave con formato mc_live_/mc_dev_ SOLO para arrancar
+      # (security-penetration-tests.service.ts + MacedClient). Relleno inerte: la función no sirve.
+      MACED_API_KEY: ${MACED_API_KEY:-mc_dev_pendiente_no_configurado}
+      TRIGGER_SECRET_KEY: ${TRIGGER_SECRET_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes: [./certs/ca.crt:/certs/ca.crt:ro]
+    networks: [db, edge]
+    deploy: { resources: { limits: { memory: 1G } } }
+    logging: *logging
+
+  app:
+    image: ${COMP_IMAGE_PREFIX}-app:${COMP_TAG}
+    restart: unless-stopped
+    depends_on: { postgres: { condition: service_healthy }, api: { condition: service_started } }
+    ports: ['${TAILNET_IP}:3000:3000']
+    environment:
+      <<: [*db-env, *s3-env]
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      NEXT_PUBLIC_SELF_HOSTED: 'true'
+      NEXT_PUBLIC_BETTER_AUTH_URL: http://${TAILNET_IP}:3000
+      NEXT_PUBLIC_PORTAL_URL: http://${TAILNET_IP}:3002
+      NEXT_PUBLIC_API_URL: http://${TAILNET_IP}:3333
+      BETTER_AUTH_URL: http://${TAILNET_IP}:3000
+      BACKEND_API_URL: http://api:3333
+      AUTH_SECRET: ${AUTH_SECRET}
+      SECRET_KEY: ${SECRET_KEY}
+      REVALIDATION_SECRET: ${REVALIDATION_SECRET}
+      UNSUBSCRIBE_SECRET: ${UNSUBSCRIBE_SECRET}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      SERVICE_TOKEN_TRIGGER: ${SERVICE_TOKEN_TRIGGER}
+      # env.mjs exige RESEND_API_KEY no vacía para ARRANCAR; el valor de relleno no envía nada.
+      RESEND_API_KEY: ${RESEND_API_KEY:-re_PENDIENTE_sin_cuenta}
+      TRIGGER_SECRET_KEY: ${TRIGGER_SECRET_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes: [./certs/ca.crt:/certs/ca.crt:ro]
+    networks: [db, edge]
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health >/dev/null || exit 1']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy: { resources: { limits: { memory: 1536M } } }
+    logging: *logging
+
+  portal:
+    image: ${COMP_IMAGE_PREFIX}-portal:${COMP_TAG}
+    restart: unless-stopped
+    depends_on: { postgres: { condition: service_healthy }, api: { condition: service_started } }
+    ports: ['${TAILNET_IP}:3002:3002']
+    environment:
+      <<: [*db-env, *s3-env]
+      NODE_ENV: production
+      PORT: '3002'
+      HOSTNAME: 0.0.0.0
+      NEXT_PUBLIC_BETTER_AUTH_URL: http://${TAILNET_IP}:3002
+      NEXT_PUBLIC_API_URL: http://${TAILNET_IP}:3333
+      BETTER_AUTH_URL: http://${TAILNET_IP}:3002
+      BACKEND_API_URL: http://api:3333
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      SERVICE_TOKEN_PORTAL: ${SERVICE_TOKEN_PORTAL}
+      RESEND_API_KEY: ${RESEND_API_KEY:-re_PENDIENTE_sin_cuenta}
+    volumes: [./certs/ca.crt:/certs/ca.crt:ro]
+    networks: [db, edge]
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3002/ >/dev/null || exit 1']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy: { resources: { limits: { memory: 768M } } }
+    logging: *logging
+
+networks:
+  db:
+    internal: true # postgres sin salida a internet ni puertos publicados
+  edge: {}
+
+volumes:
+  comp_pgdata:
+  comp_minio:

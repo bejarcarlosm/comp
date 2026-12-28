@@ -37,9 +37,8 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
-  S3Client,
 } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '../app/s3';
+import { createS3Client, getSignedUrl } from '../app/s3';
 import { openai } from '@ai-sdk/openai';
 import { streamText, convertToModelMessages, type UIMessage } from 'ai';
 import { db } from '@db';
@@ -575,7 +574,7 @@ export class PoliciesController {
       return { url: null };
     }
 
-    const s3 = new S3Client({ region: process.env.AWS_REGION || 'us-east-1' });
+    const s3 = createS3Client();
     // Force inline PDF rendering regardless of the object's stored Content-Type.
     // Files uploaded via presigned URLs can land with the wrong type (e.g. the
     // uploader's HTTP client defaults to application/x-www-form-urlencoded),
@@ -687,7 +686,7 @@ export class PoliciesController {
     if (!bucketName)
       throw new BadRequestException('File storage is not configured');
 
-    const s3 = new S3Client({ region: process.env.AWS_REGION || 'us-east-1' });
+    const s3 = createS3Client();
 
     const policy = await db.policy.findFirst({
       where: { id, organizationId, archivedAt: null },
@@ -873,7 +872,7 @@ export class PoliciesController {
     if (!bucketName)
       throw new BadRequestException('File storage is not configured');
 
-    const s3 = new S3Client({ region: process.env.AWS_REGION || 'us-east-1' });
+    const s3 = createS3Client();
 
     const policy = await db.policy.findFirst({
       where: { id, organizationId, archivedAt: null },
@@ -990,7 +989,7 @@ export class PoliciesController {
     const bucketName = process.env.APP_AWS_BUCKET_NAME;
     if (!bucketName) return { url: null };
 
-    const s3 = new S3Client({ region: process.env.AWS_REGION || 'us-east-1' });
+    const s3 = createS3Client();
     // Force inline PDF rendering regardless of the object's stored Content-Type
     // so the browser previews the document instead of downloading it.
     const url = await getSignedUrl(

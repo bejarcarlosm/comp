@@ -74,6 +74,29 @@ try {
 
 export const s3Client = s3ClientInstance;
 
+/**
+ * Builds an S3 client from the same environment as the shared client above
+ * (APP_AWS_ENDPOINT / APP_AWS_* credentials / path-style for custom endpoints).
+ * Code that used `new S3Client({ region })` directly ignored APP_AWS_ENDPOINT, so
+ * it only worked against AWS. With no explicit credentials it keeps the SDK's
+ * default credential chain (IAM roles), i.e. the upstream behaviour.
+ * (AgentBoss self-host patch, AGPL-3.0.)
+ */
+export function createS3Client(): S3Client {
+  const endpoint = process.env.APP_AWS_ENDPOINT || undefined;
+  const accessKeyId = process.env.APP_AWS_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.APP_AWS_SECRET_ACCESS_KEY;
+  return new S3Client({
+    region:
+      process.env.APP_AWS_REGION || process.env.AWS_REGION || 'us-east-1',
+    endpoint,
+    forcePathStyle: !!endpoint,
+    ...(accessKeyId && secretAccessKey
+      ? { credentials: { accessKeyId, secretAccessKey } }
+      : {}),
+  });
+}
+
 function isValidS3Host(host: string): boolean {
   const normalizedHost = host.toLowerCase();
 
